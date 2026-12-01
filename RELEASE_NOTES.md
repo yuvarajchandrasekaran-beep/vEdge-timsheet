@@ -6,6 +6,12 @@ All notable changes to TimeSync are recorded here, newest first.
 
 ---
 
+## v1.7.4 — 2026-12-01
+
+**New: welcome email on account creation.** Raised by Operations after the 27 Nov stand-up: new hires and transfers had no automated "you're set up" notice, so HR had to tell each person by hand that their account existed. Every account created — whether through the single Add User form or a bulk import — now gets an email with the application login URL, their login ID (work email), their reporting manager's name, and the right next step for their password: the current default password with a prompt to change it where password sign-in is allowed, or a note that sign-in is via SSO where it isn't (matches each deployment's `PASSWORD_LOGIN_ENABLED`/`PASSWORD_LOGIN_ALLOWED_EMAILS` setting). Includes the two support contacts for technical vs. application questions. A re-imported existing account (bulk import's update path) does not get a repeat email. See `services/mailer.ts` / `services/welcomeEmail.ts` and the new `SMTP_*` / `APP_URL` settings in `backend/.env.example` — without an SMTP relay configured, the email is logged instead of sent, so this works unchanged in local/demo setups.
+
+---
+
 ## v1.7.3 — 2026-11-24
 
 **New: exceptions to Google-only sign-in.** With password sign-in off, the accounts listed in `PASSWORD_LOGIN_ALLOWED_EMAILS` can still sign in with a password, for example a shared administrator account with no Google mailbox. The login page shows its password form again when any account may use it. The shared default password is never accepted for these accounts, so listing one doesn't reopen it to anyone who knows that password. Everyone else still signs in with Google.
@@ -33,12 +39,6 @@ All notable changes to TimeSync are recorded here, newest first.
 **Fix:** columns scrolled under the pinned Project / Task cell in the Monthly/Fortnight grid showed through its translucent tint and through the grid's left padding.
 
 See **The grid** (Section 1.2) and **Managing projects & clients** (Section 3) in the User Manual.
-
----
-
-## v1.7.0 — 2026-12-01
-
-**New: welcome email on account creation.** Raised by Operations after the 27 Nov stand-up: new hires and transfers had no automated "you're set up" notice, so HR had to tell each person by hand that their account existed. Every account created — whether through the single Add User form or a bulk import — now gets an email with the application login URL, their login ID (work email), their reporting manager's name, and the right next step for their password: the current default password with a prompt to change it where password sign-in is allowed, or a note that sign-in is via SSO where it isn't (matches each deployment's `PASSWORD_LOGIN_ENABLED`/`PASSWORD_LOGIN_ALLOWED_EMAILS` setting). Includes the two support contacts for technical vs. application questions. A re-imported existing account (bulk import's update path) does not get a repeat email. See `services/mailer.ts` / `services/welcomeEmail.ts` and the new `SMTP_*` / `APP_URL` settings in `backend/.env.example` — without an SMTP relay configured, the email is logged instead of sent, so this works unchanged in local/demo setups.
 
 ---
 
