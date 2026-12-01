@@ -266,10 +266,13 @@ This is covered in full in
 [`SCHEMA_REFERENCE.md` §10](SCHEMA_REFERENCE.md#10-whats-stubbed-vs-real--quick-index),
 but the short version: authentication, RBAC, the timesheet grid + validation
 engine, single-level approval, Excel bulk import, and reporting/export are
-fully functional end to end. SSO, real outbound email/Slack/Teams delivery, Redis,
-and S3-backed file storage are documented extension points, not implemented —
-none of the spec's core workflows depend on them, but they're needed before a
-real production rollout (spec Sections 9–11).
+fully functional end to end. The welcome email sent when a user account is
+created (`services/welcomeEmail.ts`) sends for real once `SMTP_HOST` is set
+(`services/mailer.ts`); every other notification (approvals, reminders,
+client-send) is still a console-log placeholder. SSO, real Slack/Teams
+delivery, Redis, and S3-backed file storage remain documented extension
+points, not implemented — none of the spec's core workflows depend on them,
+but they're needed before a real production rollout (spec Sections 9–11).
 
 ## 11. Testing this build
 

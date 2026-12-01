@@ -685,11 +685,12 @@ be normalized by hand in its route if it deliberately doesn't.
 | Excel bulk import (users & projects), dry-run/preview/partial-commit | Real |
 | Reports (6 standard reports), CSV/XLSX/PDF export | Real |
 | In-app notification center (read/unread) | Real |
-| Reminder/escalation background sweep (writes real in-app notifications) | Real (email delivery is a console-log placeholder) |
+| Welcome email on new account creation (single-create and bulk import) | Real — `services/welcomeEmail.ts` sends via `services/mailer.ts` once `SMTP_HOST` is set, else logs to console |
+| Reminder/escalation background sweep (writes real in-app notifications) | Real (email delivery is still a console-log placeholder) |
 | Delegation (nominate/list/revoke a temporary approval proxy) | Real |
 | Per-project/department approval chain override | Partial — table + settings API exist, routing doesn't read them yet |
 | Notification cadence rules driving the scheduler | Partial — rules are CRUD-able, scheduler uses hardcoded cadence |
 | SSO (SAML/OAuth) | Not implemented — pluggable by design, no provider chosen |
-| Real email/Slack/Teams delivery | Not implemented — `services/notify.ts` is the single seam to add a provider |
+| Real email/Slack/Teams delivery for approvals, reminders, client-send | Not implemented — `services/notify.ts` is the single seam to add a provider; `services/mailer.ts` (new) is a ready-made SMTP client it could call into |
 | Redis (sessions/cache/rate-limit) | Not implemented — in-memory JWT verification has no session store dependency yet |
 | S3-compatible file storage | Not implemented — imports are processed in-memory (`multer.memoryStorage()`) and not retained as files |

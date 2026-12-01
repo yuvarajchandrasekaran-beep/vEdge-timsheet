@@ -13,6 +13,7 @@ import { DEFAULT_PASSWORD } from "../constants/auth";
 import { buildTemplateWorkbook, readFirstSheetRows } from "../services/excel";
 import { validateUserRows, UserImportRow } from "../services/userImport";
 import { ensureDefaultProject, enrollInDefaultProject } from "../services/defaultProject";
+import { sendWelcomeEmail } from "../services/welcomeEmail";
 
 const router = Router();
 
@@ -139,6 +140,13 @@ router.post(
     await enrollInDefaultProject(user.id, defaultProjectId);
 
     await writeAuditLog({ actorId: req.user!.id, impersonatedById: req.user!.impersonatedBy ?? null, entityType: "User", entityId: user.id, action: "Create", after: serializeUser(user) });
+
+    try {
+      await sendWelcomeEmail(user);
+    } catch (err) {
+      console.error(`[welcome-email] failed to send to ${user.email}:`, err);
+    }
+
     res.status(201).json(serializeUser(user));
   })
 );
@@ -273,6 +281,10 @@ router.post(
           manager = await prisma.user.findUnique({ where: { employeeId: managerEmployeeId } });
         }
 
+        // upsert() doesn't say which branch fired — check beforehand so the welcome email
+        // below only goes out for a genuinely new account, not a re-imported existing one.
+        const existingUser = await prisma.user.findUnique({ where: { employeeId } });
+
         const passwordHash = await bcrypt.hash(DEFAULT_PASSWORD, 10);
         const user = await prisma.user.upsert({
           where: { employeeId },
@@ -299,6 +311,14 @@ router.post(
         await enrollInDefaultProject(user.id, defaultProjectId);
         await writeAuditLog({ actorId: req.user!.id, impersonatedById: req.user!.impersonatedBy ?? null, entityType: "User", entityId: user.id, action: "BulkImport", after: user });
         successRows += 1;
+
+        if (!existingUser) {
+          try {
+            await sendWelcomeEmail({ name: user.name, email: user.email, manager });
+          } catch (err) {
+            console.error(`[welcome-email] failed to send to ${user.email}:`, err);
+          }
+        }
       } catch (e: any) {
         errors.push({ row: idx + 1, errors: [e.message ?? "Unknown error"] });
       }

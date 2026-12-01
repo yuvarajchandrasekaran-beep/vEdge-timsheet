@@ -36,6 +36,12 @@ See **The grid** (Section 1.2) and **Managing projects & clients** (Section 3) i
 
 ---
 
+## v1.7.0 — 2026-12-01
+
+**New: welcome email on account creation.** Raised by Operations after the 27 Nov stand-up: new hires and transfers had no automated "you're set up" notice, so HR had to tell each person by hand that their account existed. Every account created — whether through the single Add User form or a bulk import — now gets an email with the application login URL, their login ID (work email), their reporting manager's name, and the right next step for their password: the current default password with a prompt to change it where password sign-in is allowed, or a note that sign-in is via SSO where it isn't (matches each deployment's `PASSWORD_LOGIN_ENABLED`/`PASSWORD_LOGIN_ALLOWED_EMAILS` setting). Includes the two support contacts for technical vs. application questions. A re-imported existing account (bulk import's update path) does not get a repeat email. See `services/mailer.ts` / `services/welcomeEmail.ts` and the new `SMTP_*` / `APP_URL` settings in `backend/.env.example` — without an SMTP relay configured, the email is logged instead of sent, so this works unchanged in local/demo setups.
+
+---
+
 ## v1.6.0 — 2026-11-01
 
 **New: Weekly Summary by Employee and Daily Timesheet reports.** Built from an SVP Operations request after reviewing M/I Homes client-billing examples — he'd been hand-building both formats in Excel every month to get client sign-off on billed hours. Weekly Summary by Employee groups billable hours under each employee (name + job title) and then by month, with a subtotal row, matching the summary format used for client billing. Daily Timesheet generates one printable, signable sheet per employee per week — day-by-day hours split billable/non-billable, employee/manager details, and blank signature lines — with the PDF export printing one full page per sheet in the same layout that used to be built by hand. Both are capped to a sane number of rows/sheets by default so an unfiltered export doesn't run away.
