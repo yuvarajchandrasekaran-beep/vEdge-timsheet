@@ -6,6 +6,12 @@ All notable changes to TimeSync are recorded here, newest first.
 
 ---
 
+## v1.7.5 — 2026-12-20
+
+**Fix: entries deleted after "Copy Last Week" came back on submit.** Reported by Gururaja (18 Dec): after copying last week, a day's copied entries replaced by a PTO entry reappeared in the Submit confirmation and were submitted, so the day showed more than 8 hours (one showed 15.5). Copy saves the copied hours at once, but the autosave never sent a cell that had been cleared, and `PUT /timesheets/me/:weekStart` only updates the cells it is sent, so the old hours stayed saved. Cleared or removed entries are now sent as an explicit 0 (with an empty comment, which the API stores as no comment), so they stay deleted and the Submit popup shows exactly what will be submitted. Saves still on their way now land before Copy, before Submit opens, and before Confirm & Submit, and each save goes to the week (or day) it was made in. Same fix in the Fortnight, Monthly and Daily views. "Copy previous period" in Fortnight/Monthly now shows the copy at once instead of after a reload. The Daily view could not save at all on a week with no week notes (the API refused `null`); fixed. Fixed by Nideesh Kayal in the Vivid Express container (`2656e10`) and brought back here unchanged.
+
+---
+
 ## v1.7.4 — 2026-12-01
 
 **New: welcome email on account creation.** Raised by Operations after the 27 Nov stand-up: new hires and transfers had no automated "you're set up" notice, so HR had to tell each person by hand that their account existed. Every account created — whether through the single Add User form or a bulk import — now gets an email with the application login URL, their login ID (work email), their reporting manager's name, and the right next step for their password: the current default password with a prompt to change it where password sign-in is allowed, or a note that sign-in is via SSO where it isn't (matches each deployment's `PASSWORD_LOGIN_ENABLED`/`PASSWORD_LOGIN_ALLOWED_EMAILS` setting). Includes the two support contacts for technical vs. application questions. A re-imported existing account (bulk import's update path) does not get a repeat email. See `services/mailer.ts` / `services/welcomeEmail.ts` and the new `SMTP_*` / `APP_URL` settings in `backend/.env.example` — without an SMTP relay configured, the email is logged instead of sent, so this works unchanged in local/demo setups.

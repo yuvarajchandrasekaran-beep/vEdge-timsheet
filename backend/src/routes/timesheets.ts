@@ -276,6 +276,9 @@ router.put(
     const acceptedEntries = body.entries.filter((e) => !blockingKeys.has(`${e.projectTaskId}:${e.entryDate}`));
 
     for (const entry of acceptedEntries) {
+      // An empty comment (the web app sends one to clear a comment) is no comment: stored as null,
+      // as for an entry that never had one. An omitted one leaves the comment as it is.
+      const notes = entry.notes === "" ? null : entry.notes;
       await prisma.timesheetEntry.upsert({
         where: {
           timesheetId_projectTaskId_entryDate: {
@@ -284,13 +287,13 @@ router.put(
             entryDate: new Date(entry.entryDate),
           },
         },
-        update: { hours: entry.hours, notes: entry.notes },
+        update: { hours: entry.hours, notes },
         create: {
           timesheetId: timesheet.id,
           projectTaskId: entry.projectTaskId,
           entryDate: new Date(entry.entryDate),
           hours: entry.hours,
-          notes: entry.notes,
+          notes,
         },
       });
     }

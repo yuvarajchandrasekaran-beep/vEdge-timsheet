@@ -131,22 +131,62 @@ export function reconcileRejectedEntries(
   });
 }
 
-export function rowsToEntries(rows: GridRow[]): TimesheetEntryInput[] {
+/** The key of one grid cell: "projectTaskId:entryDate" (as in `rejectedEntries`). */
+export function cellKey(projectTaskId: string, entryDate: string): string {
+  return `${projectTaskId}:${entryDate}`;
+}
+
+/** The cells that hold hours or a note on the server: where a page's `savedKeys` start (see rowsToEntries). */
+export function savedCellKeys(entries: TimesheetEntry[]): Set<string> {
+  return new Set(entries.filter((e) => e.hours > 0 || !!e.notes?.trim()).map((e) => cellKey(e.projectTaskId, e.entryDate)));
+}
+
+/**
+ * The entries an autosave sends for these rows. PUT /timesheets/me/:weekStart only updates the
+ * cells it's sent, so a saved cell that is simply left out keeps its value: a copied entry the
+ * user cleared (or whose row they removed) came back on the next reload, and at Submit.
+ * `savedKeys` holds every cell that may have hours or a note on the server (savedCellKeys of the
+ * last server data, plus each cell sent here with either). Any of them that is now blank or 0
+ * without a note, or no longer in the rows, is sent as an explicit 0 with an empty note, and
+ * every cell sent with hours or a note is added to it. A cell that isn't a number yet is left
+ * as it is.
+ */
+export function rowsToEntries(rows: GridRow[], savedKeys: Set<string>): TimesheetEntryInput[] {
   const entries: TimesheetEntryInput[] = [];
+  const kept = new Set<string>();
   for (const row of rows) {
     for (const [date, raw] of Object.entries(row.hours)) {
+      const key = cellKey(row.projectTaskId, date);
       const hours = raw.trim() === "" ? 0 : Number(raw);
-      if (Number.isNaN(hours)) continue;
-      if (hours === 0 && !row.notes[date]) continue;
-      entries.push({
-        projectTaskId: row.projectTaskId,
-        entryDate: date,
-        hours,
-        notes: row.notes[date] || undefined,
-      });
+      if (Number.isNaN(hours)) {
+        kept.add(key);
+        continue;
+      }
+      const notes = row.notes[date] ?? "";
+      if (hours === 0 && !notes) continue;
+      kept.add(key);
+      savedKeys.add(key);
+      entries.push({ projectTaskId: row.projectTaskId, entryDate: date, hours, notes });
     }
   }
+  for (const key of savedKeys) {
+    if (kept.has(key)) continue;
+    const [projectTaskId, entryDate] = key.split(":");
+    entries.push({ projectTaskId, entryDate, hours: 0, notes: "" });
+  }
   return entries;
+}
+
+/**
+ * A zero the server refused (the person is no longer on that project, say) isn't sent again by
+ * every later save: its cell is dropped from `savedKeys`.
+ */
+export function forgetRefusedZeros(savedKeys: Set<string>, sent: TimesheetEntryInput[], rejectedKeys: string[] = []) {
+  const refused = new Set(rejectedKeys);
+  for (const e of sent) {
+    const key = cellKey(e.projectTaskId, e.entryDate);
+    if (e.hours === 0 && refused.has(key)) savedKeys.delete(key);
+  }
 }
 
 export function dayTotal(rows: GridRow[], date: string): number {

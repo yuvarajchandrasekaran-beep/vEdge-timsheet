@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNod
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useCurrentWeekStart } from "../hooks/useCurrentWeek";
 import { usePageHeader } from "../hooks/usePageHeader";
-import { useCopyPeriod, useMyTimesheet, useRecallTimesheet, useSaveTimesheetDraft, useSubmitTimesheet } from "../hooks/useTimesheets";
+import { useCopyPeriod, useMyTimesheet, useRecallTimesheet, useSaveTimesheetDraft, useSubmitTimesheet, useWhenSavesLanded } from "../hooks/useTimesheets";
 import { useProjects } from "../hooks/useProjects";
 import { useDebouncedCallback } from "../hooks/useDebouncedCallback";
 import { useToast } from "../components/common/Toast";
@@ -10,7 +10,7 @@ import { getApiErrorMessage } from "../api/client";
 import { addWeeks, getWeekDays, getWeekEnd } from "../utils/week";
 import { formatHoursMinutes, formatWeekRange } from "../utils/format";
 import { DAILY_HOUR_LIMIT, WEEKLY_HOUR_LIMIT, validateCellHours, validateDayTotal, validateWeekTotal } from "../utils/validation";
-import { buildRowsFromTimesheet, dayTotal, emptyRow, reconcileRejectedEntries, rowTotal, rowsToEntries, weekTotal, type GridRow } from "../utils/timesheetGrid";
+import { buildRowsFromTimesheet, dayTotal, emptyRow, forgetRefusedZeros, reconcileRejectedEntries, rowTotal, rowsToEntries, savedCellKeys, weekTotal, type GridRow } from "../utils/timesheetGrid";
 import { StatusBadge } from "../components/common/Badge";
 import { LoadingBlock } from "../components/common/Spinner";
 import { ErrorState } from "../components/common/ErrorState";
@@ -52,6 +52,7 @@ export default function TimesheetWeeklyPage() {
   const submitMutation = useSubmitTimesheet();
   const recallMutation = useRecallTimesheet();
   const copyPeriod = useCopyPeriod();
+  const whenSavesLanded = useWhenSavesLanded();
 
   const [rows, setRows] = useState<GridRow[]>([]);
   const [weekNotes, setWeekNotes] = useState("");
@@ -61,6 +62,8 @@ export default function TimesheetWeeklyPage() {
   const [openingSubmit, setOpeningSubmit] = useState(false);
   const hydratedForWeek = useRef<string | null>(null);
   const inputRefs = useRef(new Map<string, HTMLInputElement>());
+  // Cells that may hold hours or a note on the server, so a cleared one is sent as 0 (see rowsToEntries).
+  const savedKeys = useRef(new Set<string>());
 
   const timesheet = timesheetQuery.data;
 
@@ -69,6 +72,7 @@ export default function TimesheetWeeklyPage() {
     if (timesheetQuery.isLoading) return;
     if (hydratedForWeek.current === weekStart) return;
     setRows(buildRowsFromTimesheet(timesheet, weekStart));
+    savedKeys.current = savedCellKeys(timesheet?.entries ?? []);
     setWeekNotes(timesheet?.weekNotes ?? "");
     // A stale "error" from a previous save (e.g. a network blip on last
     // week's grid) otherwise survived the week switch and resurfaced on the
@@ -103,18 +107,20 @@ export default function TimesheetWeeklyPage() {
   const isEditable = !timesheet || ["DRAFT", "RECALLED", "REJECTED"].includes(timesheet.status);
 
   // PUT /timesheets/me/:weekStart is an upsert keyed by (projectTaskId, entryDate) — entries
-  // omitted from the body are assumed left untouched server-side. That means removing a row
-  // client-side must still send explicit hours:0 for its previously-saved cells, otherwise the
-  // old values would silently survive on the backend even though the row disappears from the UI.
+  // omitted from the body are assumed left untouched server-side. That means a cleared cell, or a
+  // removed row, must still be sent as explicit hours:0 for its previously-saved cells, otherwise
+  // the old values would silently survive on the backend even though the UI shows them gone:
+  // rowsToEntries does this from savedKeys. The week is the one edited (`ws`), passed with the
+  // entries, not read when the debounced save fires: by then the page can show another week.
   // Returns the save's promise (mutateAsync, not mutate) so that flushPersist()
   // can be awaited — Submit was firing right after flushPersist() without
   // waiting for the flushed save to actually land, so it could read
   // pre-edit entries (stale "Draft"/previous-week-look data after Copy Last
   // Week + edit, or entries that hadn't actually persisted yet).
-  const persist = (entries: ReturnType<typeof rowsToEntries>, nextNotes: string) => {
+  const persist = (ws: string, entries: ReturnType<typeof rowsToEntries>, nextNotes: string) => {
     setSaveStatus("saving");
     return saveDraft
-      .mutateAsync({ weekStart, entries, weekNotes: nextNotes })
+      .mutateAsync({ weekStart: ws, entries, weekNotes: nextNotes })
       .then((data) => {
         setSaveStatus("saved");
         setLastSavedAt(new Date());
@@ -125,9 +131,11 @@ export default function TimesheetWeeklyPage() {
         // now, the grid kept showing the rejected (unsaved) value in the
         // meantime, feeding wrong totals into the day/week warnings and the
         // submit preview until that eventual reload.
-        if (data.rejectedEntries?.length) {
+        // Only into the grid of the week it saved: by the time it answers, another week can be shown.
+        if (data.rejectedEntries?.length && ws === hydratedForWeek.current) {
           setRows((prev) => reconcileRejectedEntries(prev, data.rejectedEntries!, data.entries));
         }
+        forgetRefusedZeros(savedKeys.current, entries, data.rejectedEntries);
         if (data.rejectedEntryMessages?.length) {
           showToast(`Some entries weren't saved: ${data.rejectedEntryMessages.join(" ")}`, "error");
         }
@@ -152,7 +160,7 @@ export default function TimesheetWeeklyPage() {
   function updateCell(projectTaskId: string, date: string, value: string) {
     setRows((prev) => {
       const next = prev.map((r) => (r.projectTaskId === projectTaskId ? { ...r, hours: { ...r.hours, [date]: value } } : r));
-      debouncedPersist(rowsToEntries(next), weekNotes);
+      debouncedPersist(weekStart, rowsToEntries(next, savedKeys.current), weekNotes);
       return next;
     });
   }
@@ -160,7 +168,7 @@ export default function TimesheetWeeklyPage() {
   function updateNote(projectTaskId: string, date: string, value: string) {
     setRows((prev) => {
       const next = prev.map((r) => (r.projectTaskId === projectTaskId ? { ...r, notes: { ...r.notes, [date]: value } } : r));
-      debouncedPersist(rowsToEntries(next), weekNotes);
+      debouncedPersist(weekStart, rowsToEntries(next, savedKeys.current), weekNotes);
       return next;
     });
   }
@@ -171,28 +179,24 @@ export default function TimesheetWeeklyPage() {
         ...prev,
         emptyRow(days.map((d) => d.date), option),
       ];
-      debouncedPersist(rowsToEntries(next), weekNotes);
+      debouncedPersist(weekStart, rowsToEntries(next, savedKeys.current), weekNotes);
       return next;
     });
   }
 
+  // The removed row's saved cells go out as explicit zeros through savedKeys, in this save and
+  // every later one, so a later edit within the debounce can't drop them.
   function removeRow(projectTaskId: string) {
     setRows((prev) => {
-      const removed = prev.find((r) => r.projectTaskId === projectTaskId);
       const next = prev.filter((r) => r.projectTaskId !== projectTaskId);
-      const zeroedEntries = removed
-        ? Object.entries(removed.hours)
-            .filter(([, raw]) => Number(raw) > 0)
-            .map(([date]) => ({ projectTaskId, entryDate: date, hours: 0 }))
-        : [];
-      debouncedPersist([...rowsToEntries(next), ...zeroedEntries], weekNotes);
+      debouncedPersist(weekStart, rowsToEntries(next, savedKeys.current), weekNotes);
       return next;
     });
   }
 
   function handleNotesChange(value: string) {
     setWeekNotes(value);
-    debouncedPersist(rowsToEntries(rows), value);
+    debouncedPersist(weekStart, rowsToEntries(rows, savedKeys.current), value);
   }
 
   function goToWeek(newWeek: string) {
@@ -200,7 +204,11 @@ export default function TimesheetWeeklyPage() {
     setSearchParams(newWeek === defaultWeek ? {} : { week: newWeek });
   }
 
-  function handleCopyLastWeek() {
+  async function handleCopyLastWeek() {
+    // Autosaves land first (a pending one, and any already sent), so none can overwrite the copy
+    // afterwards. If one fails, its error shows as usual, and the copy still runs.
+    await Promise.resolve(flushPersist()).catch(() => undefined);
+    await whenSavesLanded();
     copyPeriod.mutate(
       { weekStarts: [weekStart] },
       {
@@ -212,6 +220,7 @@ export default function TimesheetWeeklyPage() {
           }
           hydratedForWeek.current = null; // force re-hydrate from the new server response
           setRows(buildRowsFromTimesheet(updated, weekStart));
+          savedKeys.current = savedCellKeys(updated.entries);
           setWeekNotes(updated.weekNotes ?? "");
           hydratedForWeek.current = weekStart;
           setLastSavedAt(new Date());
@@ -254,9 +263,11 @@ export default function TimesheetWeeklyPage() {
     setOpeningSubmit(true);
     try {
       await flushPersist();
+      await whenSavesLanded();
       const fresh = await timesheetQuery.refetch();
       if (fresh.data) {
         setRows(buildRowsFromTimesheet(fresh.data, weekStart));
+        savedKeys.current = savedCellKeys(fresh.data.entries);
         setWeekNotes(fresh.data.weekNotes ?? "");
       }
       setSubmitModalOpen(true);
@@ -584,6 +595,7 @@ export default function TimesheetWeeklyPage() {
           // and a genuine autosave failure here was previously invisible.
           try {
             await flushPersist();
+            await whenSavesLanded();
           } catch (err) {
             showToast(getApiErrorMessage(err, "Couldn't save your latest changes — try again before submitting."), "error");
             return;

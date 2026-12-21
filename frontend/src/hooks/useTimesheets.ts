@@ -1,3 +1,4 @@
+import { useCallback } from "react";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiClient, downloadBlob } from "../api/client";
 import type { ListResponse, Timesheet, TimesheetSearchRow, TimesheetStatus } from "../types";
@@ -44,10 +45,14 @@ export interface SaveDraftInput {
   weekNotes?: string;
 }
 
+/** Every draft save carries this key, so useWhenSavesLanded can wait for them. */
+const SAVE_DRAFT_KEY = ["timesheets", "saveDraft"];
+
 /** PUT /timesheets/me/:weekStart — upserts entries; used for debounced autosave. */
 export function useSaveTimesheetDraft() {
   const qc = useQueryClient();
   return useMutation({
+    mutationKey: SAVE_DRAFT_KEY,
     mutationFn: async ({ weekStart, entries, weekNotes }: SaveDraftInput) => {
       const res = await apiClient.put<Timesheet>(`/timesheets/me/${weekStart}`, { entries, weekNotes });
       return res.data;
@@ -56,6 +61,28 @@ export function useSaveTimesheetDraft() {
       qc.setQueryData(["timesheets", "me", variables.weekStart], data);
     },
   });
+}
+
+/**
+ * Resolves once no draft save, from any view, is still on its way. A debounced `flush` only
+ * covers a save that hasn't started yet: one already sent could land after the refetch that
+ * opens Submit, or after a Copy, which would then miss it (or be overwritten by it).
+ */
+export function useWhenSavesLanded() {
+  const qc = useQueryClient();
+  return useCallback(
+    () =>
+      new Promise<void>((resolve) => {
+        const landed = () => qc.isMutating({ mutationKey: SAVE_DRAFT_KEY }) === 0;
+        if (landed()) return resolve();
+        const unsubscribe = qc.getMutationCache().subscribe(() => {
+          if (!landed()) return;
+          unsubscribe();
+          resolve();
+        });
+      }),
+    [qc]
+  );
 }
 
 export function useSubmitTimesheet() {
