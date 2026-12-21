@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { format, parseISO } from "date-fns";
-import { useMyTimesheet, useSaveTimesheetDraft, useSubmitTimesheet } from "../hooks/useTimesheets";
+import { useMyTimesheet, useSaveTimesheetDraft, useSubmitTimesheet, useWhenSavesLanded } from "../hooks/useTimesheets";
 import { useProjects } from "../hooks/useProjects";
 import { useHolidayMap } from "../hooks/useHolidays";
 import { useDebouncedCallback } from "../hooks/useDebouncedCallback";
 import { getWeekDays, getWeekEnd, getWeekStart } from "../utils/week";
+import { cellKey, forgetRefusedZeros, savedCellKeys } from "../utils/timesheetGrid";
 import { usePageHeader } from "../hooks/usePageHeader";
 import { DAILY_HOUR_LIMIT, validateCellHours, validateDayTotal } from "../utils/validation";
 import { formatHoursMinutes, formatWeekRange } from "../utils/format";
@@ -54,6 +55,7 @@ export default function TimesheetDayPage() {
   const projectsQuery = useProjects({ status: "ACTIVE", page: 1, pageSize: 100, mine: true });
   const saveDraft = useSaveTimesheetDraft();
   const submitMutation = useSubmitTimesheet();
+  const whenSavesLanded = useWhenSavesLanded();
   const { showToast } = useToast();
 
   const [lines, setLines] = useState<DayLine[]>([]);
@@ -61,12 +63,15 @@ export default function TimesheetDayPage() {
   const [submitModalOpen, setSubmitModalOpen] = useState(false);
   const [openingSubmit, setOpeningSubmit] = useState(false);
   const hydratedKey = useRef<string | null>(null);
+  // This day's cells that may hold hours or a note on the server, so a removed line is sent as 0.
+  const savedKeys = useRef(new Set<string>());
 
   useEffect(() => {
     if (timesheetQuery.isLoading) return;
     const key = `${weekStart}|${date}`;
     if (hydratedKey.current === key) return;
     const dayEntries = (timesheetQuery.data?.entries ?? []).filter((e) => e.entryDate === date);
+    savedKeys.current = savedCellKeys(dayEntries);
     setLines(
       dayEntries.map((e) => ({
         projectTaskId: e.projectTaskId,
@@ -109,46 +114,67 @@ export default function TimesheetDayPage() {
   const timesheet = timesheetQuery.data;
   const isEditable = !timesheet || ["DRAFT", "RECALLED", "REJECTED"].includes(timesheet.status);
 
-  function persist(nextLines: DayLine[]) {
-    setSaveStatus("saving");
+  // What a save of these lines sends: every line of this day (a cleared one as 0, a cleared note
+  // as ""), and an explicit 0 for each of the day's saved cells no longer in the lines (removed,
+  // or replaced by Copy from previous day): PUT only updates the cells it's sent. Built when the
+  // lines change, with this day's date; the save may fire later, when another day is shown.
+  function entriesFor(nextLines: DayLine[]): TimesheetEntryInput[] {
     const entries: TimesheetEntryInput[] = nextLines.map((l) => ({
       projectTaskId: l.projectTaskId,
       entryDate: date,
       hours: Number(l.hours) || 0,
-      notes: l.notes || undefined,
+      notes: l.notes,
     }));
-    saveDraft.mutate(
-      { weekStart, entries, weekNotes: timesheet?.weekNotes },
-      {
-        onSuccess: (data) => {
-          setSaveStatus("saved");
-          // A line can type-check but still get rejected server-side (no
-          // note on an over-8h entry, outside a project's window, over an
-          // hour cap) — without the toast, it just silently reverted on the
-          // next reload with no indication why; without correcting `lines`
-          // right now, the grid kept showing the rejected (unsaved) value in
-          // the meantime, feeding a wrong total into this day's own warning.
-          if (data.rejectedEntries?.length) {
-            const rejected = new Set(data.rejectedEntries);
-            setLines((prev) =>
-              prev.map((l) => {
-                if (!rejected.has(`${l.projectTaskId}:${date}`)) return l;
-                const authoritative = data.entries.find((e) => e.projectTaskId === l.projectTaskId && e.entryDate === date);
-                return { ...l, hours: authoritative ? String(authoritative.hours) : "", notes: authoritative?.notes ?? "" };
-              })
-            );
-          }
-          if (data.rejectedEntryMessages?.length) {
-            showToast(`Some entries weren't saved: ${data.rejectedEntryMessages.join(" ")}`, "error");
-          }
-        },
-        onError: () => setSaveStatus("error"),
-      }
-    );
+    const sent = new Set(entries.map((e) => cellKey(e.projectTaskId, date)));
+    for (const key of savedKeys.current) {
+      const [projectTaskId, entryDate] = key.split(":");
+      if (entryDate !== date || sent.has(key)) continue;
+      entries.push({ projectTaskId, entryDate, hours: 0, notes: "" });
+    }
+    for (const e of entries) if (e.hours > 0 || e.notes) savedKeys.current.add(cellKey(e.projectTaskId, date));
+    return entries;
+  }
+
+  // The week and its notes are the edited day's, passed with the entries. Returns the save's
+  // promise (mutateAsync, as in Week View), so `await flushPersist()` waits for it to land.
+  function persist(entries: TimesheetEntryInput[], ws: string, weekNotes: string | undefined) {
+    setSaveStatus("saving");
+    return saveDraft
+      .mutateAsync({ weekStart: ws, entries, weekNotes })
+      .then((data) => {
+        setSaveStatus("saved");
+        // A line can type-check but still get rejected server-side (no
+        // note on an over-8h entry, outside a project's window, over an
+        // hour cap) — without the toast, it just silently reverted on the
+        // next reload with no indication why; without correcting `lines`
+        // right now, the grid kept showing the rejected (unsaved) value in
+        // the meantime, feeding a wrong total into this day's own warning.
+        if (data.rejectedEntries?.length) {
+          const rejected = new Set(data.rejectedEntries);
+          setLines((prev) =>
+            prev.map((l) => {
+              if (!rejected.has(`${l.projectTaskId}:${date}`)) return l;
+              const authoritative = data.entries.find((e) => e.projectTaskId === l.projectTaskId && e.entryDate === date);
+              return { ...l, hours: authoritative ? String(authoritative.hours) : "", notes: authoritative?.notes ?? "" };
+            })
+          );
+        }
+        forgetRefusedZeros(savedKeys.current, entries, data.rejectedEntries);
+        if (data.rejectedEntryMessages?.length) {
+          showToast(`Some entries weren't saved: ${data.rejectedEntryMessages.join(" ")}`, "error");
+        }
+        return data;
+      })
+      .catch((err) => {
+        setSaveStatus("error");
+        throw err;
+      });
   }
 
   const { debounced: debouncedPersist, flush: flushPersist } = useDebouncedCallback(persist, AUTOSAVE_DELAY);
-  useEffect(() => () => flushPersist(), [date]); // eslint-disable-line react-hooks/exhaustive-deps
+  // A week without notes comes back with weekNotes null, which the API refuses (400): send none then.
+  const persistLines = (nextLines: DayLine[]) => debouncedPersist(entriesFor(nextLines), weekStart, timesheet?.weekNotes ?? undefined);
+  useEffect(() => () => void flushPersist(), [date]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // weekDayTotals/submitWarnings above both already read from the same
   // `timesheet` query object, so they can't disagree with EACH OTHER — but
@@ -167,9 +193,11 @@ export default function TimesheetDayPage() {
     setOpeningSubmit(true);
     try {
       await flushPersist();
+      await whenSavesLanded();
       const fresh = await timesheetQuery.refetch();
       const dayEntries = (fresh.data?.entries ?? []).filter((e) => e.entryDate === date);
       if (fresh.data) {
+        savedKeys.current = savedCellKeys(dayEntries);
         setLines(
           dayEntries.map((e) => ({
             projectTaskId: e.projectTaskId,
@@ -194,7 +222,7 @@ export default function TimesheetDayPage() {
   function updateLine(projectTaskId: string, patch: Partial<DayLine>) {
     setLines((prev) => {
       const next = prev.map((l) => (l.projectTaskId === projectTaskId ? { ...l, ...patch } : l));
-      debouncedPersist(next);
+      persistLines(next);
       return next;
     });
   }
@@ -202,23 +230,17 @@ export default function TimesheetDayPage() {
   function addLine(option: TaskOption) {
     setLines((prev) => {
       const next = [...prev, { ...option, hours: "", notes: "" }];
-      debouncedPersist(next);
+      persistLines(next);
       return next;
     });
   }
 
+  // The removed line's saved cell goes out as an explicit 0 (entriesFor), in this save and every
+  // later one, so a pending save can't bring it back.
   function removeLine(projectTaskId: string) {
     setLines((prev) => {
-      const removed = prev.find((l) => l.projectTaskId === projectTaskId);
       const next = prev.filter((l) => l.projectTaskId !== projectTaskId);
-      // Explicitly zero the removed line server-side (see weekly view for why).
-      if (removed && Number(removed.hours) > 0) {
-        saveDraft.mutate({
-          weekStart,
-          entries: [{ projectTaskId, entryDate: date, hours: 0 }],
-          weekNotes: timesheet?.weekNotes,
-        });
-      }
+      persistLines(next);
       return next;
     });
   }
@@ -244,7 +266,7 @@ export default function TimesheetDayPage() {
       notes: "",
     }));
     setLines(nextLines);
-    debouncedPersist(nextLines);
+    persistLines(nextLines);
   }
 
   const dayTotalHours = lines.reduce((sum, l) => sum + (Number(l.hours) || 0), 0);
@@ -456,6 +478,7 @@ export default function TimesheetDayPage() {
             // week as it was BEFORE that last edit.
             try {
               await flushPersist();
+              await whenSavesLanded();
             } catch (err) {
               showToast(getApiErrorMessage(err, "Couldn't save your latest changes — try again before submitting."), "error");
               return;

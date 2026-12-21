@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNod
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import clsx from "clsx";
 import { usePageHeader } from "../hooks/usePageHeader";
-import { useCopyPeriod, useExportPeriod, useMyTimesheetsForPeriod, useSaveTimesheetDraft, useSubmitBatch } from "../hooks/useTimesheets";
+import { useCopyPeriod, useExportPeriod, useMyTimesheetsForPeriod, useSaveTimesheetDraft, useSubmitBatch, useWhenSavesLanded } from "../hooks/useTimesheets";
 import { useProjects } from "../hooks/useProjects";
 import { useKeyedDebouncedCallback } from "../hooks/useKeyedDebouncedCallback";
 import { useToast } from "../components/common/Toast";
@@ -12,10 +12,13 @@ import { formatWeekRange } from "../utils/format";
 import { validateCellHours, validateDayTotal } from "../utils/validation";
 import {
   buildRowsFromTimesheets,
+  cellKey,
   dayTotal,
   emptyRow,
+  forgetRefusedZeros,
   reconcileRejectedEntries,
   rowsToEntries,
+  savedCellKeys,
   weekTotal,
   type GridRow,
 } from "../utils/timesheetGrid";
@@ -109,6 +112,7 @@ export default function TimesheetPeriodPage({ kind }: { kind: PeriodKind }) {
   const copyPeriod = useCopyPeriod();
   const exportPeriod = useExportPeriod();
   const submitBatch = useSubmitBatch();
+  const whenSavesLanded = useWhenSavesLanded();
 
   const [rows, setRows] = useState<GridRow[]>([]);
   const [globalComment, setGlobalComment] = useState("");
@@ -119,19 +123,23 @@ export default function TimesheetPeriodPage({ kind }: { kind: PeriodKind }) {
   const hydratedComment = useRef<string | null>(null);
   const lastPushedComment = useRef<string | null>(null);
   const inputRefs = useRef(new Map<string, HTMLInputElement>());
+  // Cells that may hold hours or a note on the server, so a cleared one is sent as 0 (see rowsToEntries).
+  const savedKeys = useRef(new Set<string>());
 
   const allLoaded = summaryQueries.every((q) => q.data !== undefined);
   const weekStartsKey = weekStarts.join(",");
 
   // Hydrate the unified grid once all weeks in the period have loaded — keyed
-  // on the period itself so navigating to a different month/fortnight (or a
-  // fresh Copy) re-hydrates, but a background refetch of the same period
-  // doesn't clobber in-progress edits.
+  // on the period itself so navigating to a different month/fortnight
+  // re-hydrates, but a background refetch of the same period doesn't clobber
+  // in-progress edits. (A Copy rebuilds the grid itself: handleCopyPeriod.)
   useEffect(() => {
     if (!allLoaded) return;
     if (hydratedKey.current === weekStartsKey) return;
     hydratedKey.current = weekStartsKey;
-    setRows(buildRowsFromTimesheets(summaryQueries.map((q) => q.data), allDates));
+    const timesheets = summaryQueries.map((q) => q.data);
+    setRows(buildRowsFromTimesheets(timesheets, allDates));
+    savedKeys.current = savedCellKeys(timesheets.flatMap((t) => t?.entries ?? []));
     setSaveStatus("idle");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [allLoaded, weekStartsKey]);
@@ -220,6 +228,7 @@ export default function TimesheetPeriodPage({ kind }: { kind: PeriodKind }) {
         if (data.rejectedEntries?.length) {
           setRows((prev) => reconcileRejectedEntries(prev, data.rejectedEntries!, data.entries));
         }
+        forgetRefusedZeros(savedKeys.current, entries, data.rejectedEntries);
         if (data.rejectedEntryMessages?.length) {
           showToast(`Some entries weren't saved: ${data.rejectedEntryMessages.join(" ")}`, "error");
         }
@@ -240,7 +249,7 @@ export default function TimesheetPeriodPage({ kind }: { kind: PeriodKind }) {
   function persistWeekOf(nextRows: GridRow[], date: string) {
     const ws = weekStartOfDate(date);
     const weekDates = getWeekDays(ws).map((d) => d.date);
-    const weekEntries = rowsToEntries(nextRows).filter((e) => weekDates.includes(e.entryDate));
+    const weekEntries = rowsToEntries(nextRows, savedKeys.current).filter((e) => weekDates.includes(e.entryDate));
     debouncedPersist(ws, weekEntries, globalComment);
   }
 
@@ -251,12 +260,17 @@ export default function TimesheetPeriodPage({ kind }: { kind: PeriodKind }) {
     if (!allLoaded) return;
     if (lastPushedComment.current === globalComment) return;
     lastPushedComment.current = globalComment;
-    for (const ws of weekStarts) {
-      if (!isWeekEditable(ws)) continue;
-      const weekDates = getWeekDays(ws).map((d) => d.date);
-      const weekEntries = rowsToEntries(rows).filter((e) => weekDates.includes(e.entryDate));
-      debouncedPersist(ws, weekEntries, globalComment);
-    }
+    // The rows are read through an updater: in the commit that hydrates a new period, `rows` here
+    // is still the previous period's, and its cells would be sent as this period's.
+    setRows((current) => {
+      for (const ws of weekStarts) {
+        if (!isWeekEditable(ws)) continue;
+        const weekDates = getWeekDays(ws).map((d) => d.date);
+        const weekEntries = rowsToEntries(current, savedKeys.current).filter((e) => weekDates.includes(e.entryDate));
+        debouncedPersist(ws, weekEntries, globalComment);
+      }
+      return current;
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [globalComment, allLoaded]);
 
@@ -296,16 +310,14 @@ export default function TimesheetPeriodPage({ kind }: { kind: PeriodKind }) {
       if (removed && rowHasLockedHours(removed)) return prev;
       const next = prev.filter((r) => r.projectTaskId !== projectTaskId);
       if (removed) {
+        // The removed row's saved cells go out as explicit zeros through savedKeys, in this save
+        // and every later one for the week, so a later edit within the debounce can't drop them.
         for (const ws of weekStarts) {
           if (!isWeekEditable(ws)) continue;
           const weekDates = getWeekDays(ws).map((d) => d.date);
-          const hadHours = weekDates.some((d) => Number(removed.hours[d]) > 0);
-          if (!hadHours) continue;
-          const zeroed = weekDates
-            .filter((d) => Number(removed.hours[d]) > 0)
-            .map((d) => ({ projectTaskId, entryDate: d, hours: 0 }));
-          const weekEntries = rowsToEntries(next).filter((e) => weekDates.includes(e.entryDate));
-          debouncedPersist(ws, [...weekEntries, ...zeroed], globalComment);
+          if (!weekDates.some((d) => savedKeys.current.has(cellKey(projectTaskId, d)))) continue;
+          const weekEntries = rowsToEntries(next, savedKeys.current).filter((e) => weekDates.includes(e.entryDate));
+          debouncedPersist(ws, weekEntries, globalComment);
         }
       }
       return next;
@@ -384,11 +396,25 @@ export default function TimesheetPeriodPage({ kind }: { kind: PeriodKind }) {
     setSearchParams(nextAnchor === defaultAnchor ? {} : { anchor: nextAnchor });
   }
 
-  function handleCopyPeriod() {
+  async function handleCopyPeriod() {
+    // Autosaves land first (pending ones, and any already sent), so none can overwrite the copy
+    // afterwards. If one fails, its error shows as usual, and the copy still runs.
+    const period = weekStartsKey;
+    await Promise.allSettled(flushAll());
+    await whenSavesLanded();
     copyPeriod.mutate(
       { weekStarts },
       {
-        onSuccess: () => showToast("Copied hours and projects/tasks from the previous period. Comments were left blank.", "success"),
+        onSuccess: async () => {
+          showToast("Copied hours and projects/tasks from the previous period. Comments were left blank.", "success");
+          // The grid is hydrated once per period, so the copy has to be shown here (as the Weekly
+          // view does), from every week of the period as saved now (the copy skips weeks with
+          // nothing to copy), unless another period is on screen by then.
+          const fresh = (await Promise.all(summaryQueries.map((q) => q.refetch()))).map((r) => r.data);
+          if (hydratedKey.current !== period || fresh.some((t) => t === undefined)) return;
+          setRows(buildRowsFromTimesheets(fresh, allDates));
+          savedKeys.current = savedCellKeys(fresh.flatMap((t) => t?.entries ?? []));
+        },
         onError: (err) => showToast(getApiErrorMessage(err, "Couldn't copy the previous period."), "error"),
       }
     );
@@ -413,10 +439,12 @@ export default function TimesheetPeriodPage({ kind }: { kind: PeriodKind }) {
     setOpeningSubmit(true);
     try {
       await Promise.all(flushAll());
+      await whenSavesLanded();
       const refetched = await Promise.all(summaryQueries.map((q) => q.refetch()));
       const freshData = refetched.map((r) => r.data);
       if (freshData.every((d) => d !== undefined)) {
         setRows(buildRowsFromTimesheets(freshData, allDates));
+        savedKeys.current = savedCellKeys(freshData.flatMap((t) => t?.entries ?? []));
       }
       setSubmitModalOpen(true);
     } catch (err) {
@@ -429,6 +457,7 @@ export default function TimesheetPeriodPage({ kind }: { kind: PeriodKind }) {
   async function handleConfirmSubmit() {
     try {
       await Promise.all(flushAll());
+      await whenSavesLanded();
     } catch (err) {
       showToast(getApiErrorMessage(err, "Couldn't save your latest changes — try again before submitting."), "error");
       return;
